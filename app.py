@@ -5,7 +5,8 @@
 
 from pathlib import Path
 
-from ipyleaflet import TileLayer
+from ipyleaflet import TileLayer, WidgetControl
+import ipywidgets as widgets
 import leafmap.leafmap as leafmap
 import pandas as pd
 import plotly.express as px
@@ -265,4 +266,277 @@ def Page():
         style={"width": "75%", "max-width": "100%", "min-width": "0", "margin": "0"}
     ):
         solara.DataFrame(級距站數表, scrollable=False)
+
+
+#保留原本台北頁面，讓新頁面可以和它一起呈現。
+台北市YouBike頁面 = Page
+
+#W12
+from tdx import 即時模式, 取得即時資料
+
+
+狀態樣式 = {
+    "空車": {"顏色": "#D55E00", "大小": 11},
+    "滿站": {"顏色": "#0072B2", "大小": 9},
+    "正常": {"顏色": "#009E73", "大小": 7},
+    "暫停營運": {"顏色": "#777777", "大小": 5},
+}
+狀態篩選 = solara.reactive("全部狀態")
+
+
+def 計算狀態指標(全部資料, 顯示資料, 篩選狀態):
+    """依目前按鈕選項回傳要顯示的指標卡片。"""
+    if 篩選狀態 == "全部狀態":
+        指標 = []
+        for 狀態名稱 in ["空車", "滿站", "正常", "暫停營運"]:
+            站數 = int((全部資料["狀態"] == 狀態名稱).sum())
+            指標.append((f"{狀態名稱}站數", f"{站數} 站", ""))
+
+        可借車總數 = int(全部資料["可借車"].fillna(0).sum())
+        指標.append(("可借車輛總數", f"{可借車總數} 輛", ""))
+        return 指標
+
+    站數 = len(顯示資料)
+    可借車總數 = int(顯示資料["可借車"].fillna(0).sum())
+
+    if 篩選狀態 == "空車":
+        尚有營運的總站數 = int((全部資料["狀態"] != "暫停營運").sum())
+        if 尚有營運的總站數 == 0:
+            比例文字 = "不適用"
+        else:
+            比例文字 = f"{站數 / 尚有營運的總站數 * 100:.1f}%"
+
+        可還車空位總數 = int(顯示資料["可還空位"].fillna(0).sum())
+        return [
+            ("空車站數", f"{站數} 站", ""),
+            (
+                "空車站數比例",
+                比例文字,
+                f"空車站數 ÷ 尚有營運的總站數（{尚有營運的總站數} 站）",
+            ),
+            ("可還車空位總數", f"{可還車空位總數} 個", ""),
+        ]
+
+    if 篩選狀態 == "滿站":
+        尚有營運的總站數 = int((全部資料["狀態"] != "暫停營運").sum())
+        if 尚有營運的總站數 == 0:
+            比例文字 = "不適用"
+        else:
+            比例文字 = f"{站數 / 尚有營運的總站數 * 100:.1f}%"
+
+        return [
+            ("滿站站數", f"{站數} 站", ""),
+            (
+                "滿站站數比例",
+                比例文字,
+                f"滿站站數 ÷ 尚有營運的總站數（{尚有營運的總站數} 站）",
+            ),
+            ("可借車輛總數", f"{可借車總數} 輛", ""),
+        ]
+
+    if 篩選狀態 == "正常":
+        return [
+            ("正常站數", f"{站數} 站", ""),
+            ("可借車輛總數", f"{可借車總數} 輛", ""),
+        ]
+
+    return [("暫停營運站數", f"{站數} 站", "")]
+
+
+def 建立狀態地圖(資料, 資料時間文字):
+    """用色盲友善顏色與不同圓點大小表示站點狀態。"""
+    有座標資料 = 資料.dropna(subset=["經度", "緯度"])
+    if 有座標資料.empty:
+        return None
+
+    中心緯度 = float(有座標資料["緯度"].mean())
+    中心經度 = float(有座標資料["經度"].mean())
+    地圖 = leafmap.Map(
+        center=(中心緯度, 中心經度),
+        zoom=11,
+        height="min(65vh, 640px)",
+        scroll_wheel_zoom=True,
+        draw_control=False,
+        measure_control=False,
+    )
+    地圖.layout.width = "100%"
+    地圖.layers = ()
+    地圖.add_layer(
+        TileLayer(
+            url="https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+            attribution="© OpenStreetMap contributors",
+            name="OpenStreetMap",
+        )
+    )
+
+    站點特徵 = []
+    for 站 in 有座標資料.itertuples():
+        可借車數 = "無資料" if pd.isna(站.可借車) else int(站.可借車)
+        可還空位 = "無資料" if pd.isna(站.可還空位) else int(站.可還空位)
+        站點特徵.append(
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Point",
+                    "coordinates": [float(站.經度), float(站.緯度)],
+                },
+                "properties": {
+                    "站名": str(站.站名),
+                    "狀態": str(站.狀態),
+                    "可借車數": 可借車數,
+                    "可還空位": 可還空位,
+                },
+            }
+        )
+
+    def 站點樣式(特徵):
+        """依站點狀態設定圓點顏色和大小。"""
+        狀態 = 特徵["properties"]["狀態"]
+        樣式 = 狀態樣式[狀態]
+        return {
+            "radius": 樣式["大小"],
+            "color": "#202020",
+            "weight": 1.5,
+            "fillColor": 樣式["顏色"],
+            "fillOpacity": 0.9,
+        }
+
+    地圖.add_geojson(
+        {"type": "FeatureCollection", "features": 站點特徵},
+        layer_name="YouBike 站點狀態",
+        style_callback=站點樣式,
+        point_style={"radius": 7},
+        info_mode="on_click",
+        fields=["站名", "狀態", "可借車數", "可還空位"],
+        zoom_to_layer=False,
+    )
+    地圖.add_legend(
+        title="站點狀態（顏色與圓點大小）",
+        legend_dict={名稱: 樣式["顏色"] for 名稱, 樣式 in 狀態樣式.items()},
+        position="bottomright",
+        shape_type="circle",
+    )
+    時間標籤 = widgets.HTML(
+        value=(
+            '<div style="background:#ffffff; padding:8px 10px; '
+            'border:1px solid #777777; border-radius:4px; color:#202020; '
+            'font-size:12px; line-height:1.5;">'
+            f'<strong>目前資料更新時間</strong><br>{資料時間文字}'
+            "</div>"
+        )
+    )
+    地圖.add_control(WidgetControl(widget=時間標籤, position="bottomleft"))
+    return 地圖
+
+
+def 格式化資料時間(時間):
+    """格式化 tdx.py 提供的 TDX UpdateTime。"""
+    if 時間 is None or pd.isna(時間):
+        return "無資料"
+    if hasattr(時間, "strftime"):
+        return 時間.strftime("%Y-%m-%d %H:%M:%S %Z")
+    return str(時間)
+
+
+@solara.component
+def 高雄市YouBike頁面():
+    solara.Title("高雄 YouBike 站點即時狀態地圖")
+    solara.Markdown("# 高雄 YouBike 站點即時狀態地圖")
+
+    回應 = 取得即時資料("Kaohsiung")
+    資料 = 回應["表"]
+    if 狀態篩選.value == "全部狀態":
+        顯示資料 = 資料
+    else:
+        顯示資料 = 資料[資料["狀態"] == 狀態篩選.value]
+
+    指標列表 = 計算狀態指標(資料, 顯示資料, 狀態篩選.value)
+
+    solara.Markdown("## 指標")
+    卡片樣式 = {
+        "padding": "10px 12px",
+        "border": "1px solid #d8dee4",
+        "border-radius": "10px",
+        "background-color": "#cad1aa",
+        "min-width": "0",
+    }
+    with solara.Div(
+        style={
+            "display": "grid",
+            "grid-template-columns": "repeat(auto-fit, minmax(100px, 180px))",
+            "justify-content": "start",
+            "gap": "8px",
+            "margin": "8px 0 20px",
+        }
+    ):
+        for 指標名稱, 指標值, 補充說明 in 指標列表:
+            with solara.Div(style=卡片樣式):
+                solara.Markdown(f"**{指標名稱}**\n\n## {指標值}\n\n{補充說明}")
+
+    if 回應["錯誤"]:
+        solara.Warning(
+            f"{回應['錯誤']}；目前顯示資料時間為 {格式化資料時間(回應['資料時間'])}。"
+        )
+    if 回應["沒有座標"]:
+        solara.Warning(f"有 {回應['沒有座標']} 筆可借車資料找不到對應站點資料，未顯示於地圖。")
+
+    if 顯示資料.empty:
+        solara.Warning("目前沒有可顯示的站點資料。")
+        return
+
+    地圖 = 建立狀態地圖(顯示資料, 格式化資料時間(回應["資料時間"]))
+    if 地圖 is None:
+        solara.Warning("目前沒有含座標的站點可顯示。")
+        return
+
+    solara.Markdown("## 站點地圖")
+    solara.Markdown("選擇狀態以同步篩選地圖與上方指標：")
+    with solara.Row(
+        style={
+            "display": "flex",
+            "flex-wrap": "wrap",
+            "gap": "8px",
+            "margin": "8px 0 12px",
+        }
+    ):
+        for 選項 in ["全部狀態"] + list(狀態樣式):
+            solara.Button(
+                label=選項,
+                on_click=lambda 選取狀態=選項: setattr(狀態篩選, "value", 選取狀態),
+                outlined=狀態篩選.value != 選項,
+                color="primary",
+            )
+    with solara.Div(style={"width": "100%", "min-width": "0", "isolation": "isolate"}):
+        solara.display(地圖)
+
+    if 即時模式 and 回應["下次更新"] is not None:
+        下次更新文字 = 格式化資料時間(回應["下次更新"])
+    else:
+        下次更新文字 = "快照模式，無下次更新"
+
+    solara.Markdown(
+        "## 資料資訊\n"
+        "- **資料來源：** TDX 運輸資料流通服務，高雄市公共自行車站點與車輛資料。\n"
+        f"- **資料時間（TDX UpdateTime）：** {格式化資料時間(回應['資料時間'])}\n"
+        f"- **下次更新時間：** {下次更新文字}"
+    )
+
+
+頁面選擇 = solara.reactive("高雄市")
+
+
+@solara.component
+def Page():
+    solara.Title("YouBike 站點觀察")
+    solara.Markdown("# YouBike 站點觀察")
+    solara.Select(
+        "選擇城市",
+        value=頁面選擇,
+        values=["臺北市", "高雄市"],
+    )
+
+    if 頁面選擇.value == "臺北市":
+        台北市YouBike頁面()
+    else:
+        高雄市YouBike頁面()
 

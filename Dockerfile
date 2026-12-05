@@ -8,6 +8,7 @@ ENV HOME=/home/user \
     PATH=/home/user/.local/bin:$PATH
 WORKDIR $HOME/app
 
+ENV SOLARA_KERNEL_CULL_TIMEOUT=2m
 # 先裝套件、再複製程式：只改程式時，不用重裝套件
 COPY --chown=user requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
