@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ipyleaflet import TileLayer, WidgetControl
 import ipywidgets as widgets
+import ipyvue
 import leafmap.leafmap as leafmap
 import pandas as pd
 import plotly.express as px
@@ -19,6 +20,9 @@ DATA_PATH = Path(__file__).parent / "data" / "w3_youbike_long3.csv"
 df = pd.read_csv(DATA_PATH, dtype={"sno": str, "act": str})
 print("[效能測試]正在載入csv檔") #檢驗csv是否重複讀檔
 df = df[df["act"] == "1"]  # 只看營運中的站
+
+行政區對照_PATH = Path(__file__).parent / "data" / "station_uid_township.csv"
+行政區對照 = pd.read_csv(行政區對照_PATH, dtype={"StationUID": str})
 
 時段們 = sorted(df["時段"].unique())
 行政區們 = ["全部行政區"] + sorted(df["sarea"].unique())
@@ -275,6 +279,69 @@ def Page():
 from tdx import 即時模式, 取得即時資料
 
 
+ipyvue.define_module(
+    "youbike-page-visibility-timer",
+    code='''
+import { h } from "vue";
+
+export const PageVisibilityTimer = {
+  data() {
+    return { timerId: null, visibilityHandler: null };
+  },
+  methods: {
+    tick() {},
+    startTimer() {
+      if (this.timerId === null) {
+        this.timerId = window.setInterval(() => this.tick(), 60_000);
+      }
+    },
+    stopTimer() {
+      if (this.timerId !== null) {
+        window.clearInterval(this.timerId);
+        this.timerId = null;
+      }
+    },
+    removeVisibilityHandler() {
+      document.removeEventListener("visibilitychange", this.visibilityHandler);
+      this.stopTimer();
+    },
+  },
+  mounted() {
+    this.visibilityHandler = () => {
+      if (document.visibilityState === "visible") {
+        this.tick();
+        this.startTimer();
+      } else {
+        this.stopTimer();
+      }
+    };
+    document.addEventListener("visibilitychange", this.visibilityHandler);
+    if (document.visibilityState === "visible") {
+      this.startTimer();
+    }
+  },
+  beforeDestroy() {
+    this.removeVisibilityHandler();
+  },
+  beforeUnmount() {
+    this.removeVisibilityHandler();
+  },
+  render() {
+    return h("span", { style: { display: "none" } });
+  },
+};
+''',
+)
+
+
+@solara.component_vue(
+    esm_module="youbike-page-visibility-timer",
+    esm_export="PageVisibilityTimer",
+)
+def 頁面可見時計時器(event_tick):
+    pass
+
+
 狀態樣式 = {
     "空車": {"顏色": "#D55E00", "大小": 11},
     "滿站": {"顏色": "#0072B2", "大小": 9},
@@ -343,7 +410,97 @@ def 計算狀態指標(全部資料, 顯示資料, 篩選狀態):
     return [("暫停營運站數", f"{站數} 站", "")]
 
 
-def 建立狀態地圖(資料, 資料時間文字):
+def 計算各區統計(資料):
+    """合併鄉鎮市區對照，計算各區總站數、空站數和滿站數。"""
+    合併資料 = 資料.merge(
+        行政區對照,
+        on="StationUID",
+        how="left",
+        validate="one_to_one",
+    )
+    未對應行政區數 = int(合併資料["鄉鎮市區"].isna().sum())
+    有行政區資料 = 合併資料.dropna(subset=["鄉鎮市區"]).copy()
+
+    if 有行政區資料.empty:
+        空表 = pd.DataFrame(
+            columns=["鄉鎮市區", "總站數", "空站數", "滿站數", "營運站數", "空站比例", "空站比例(%)"]
+        )
+        return 空表, 未對應行政區數
+
+    有行政區資料["空站"] = (有行政區資料["狀態"] == "空車").astype(int)
+    有行政區資料["滿站"] = (有行政區資料["狀態"] == "滿站").astype(int)
+    有行政區資料["營運中"] = (有行政區資料["狀態"] != "暫停營運").astype(int)
+
+    統計表 = (
+        有行政區資料.groupby("鄉鎮市區")
+        .agg(
+            總站數=("StationUID", "size"),
+            空站數=("空站", "sum"),
+            滿站數=("滿站", "sum"),
+            營運站數=("營運中", "sum"),
+        )
+        .reset_index()
+    )
+    統計表["空站比例"] = float("nan")
+    有營運站的區 = 統計表["營運站數"] > 0
+    統計表.loc[有營運站的區, "空站比例"] = (
+        統計表.loc[有營運站的區, "空站數"]
+        / 統計表.loc[有營運站的區, "營運站數"]
+    )
+    統計表["空站比例(%)"] = (統計表["空站比例"] * 100).round(1)
+    統計表 = 統計表.sort_values("總站數", ascending=True).reset_index(drop=True)
+    return 統計表, 未對應行政區數
+
+
+def 建立各區空站比例圖(統計表):
+    """建立各鄉鎮市區空站比例橫條圖。"""
+    圖 = px.bar(
+        統計表,
+        x="空站比例",
+        y="鄉鎮市區",
+        orientation="h",
+        title="各鄉鎮市區空站比例",
+        labels={"鄉鎮市區": "", "空站比例": "空站比例"},
+    )
+    圖.update_layout(
+        autosize=True,
+        xaxis_tickformat=".0%",
+        yaxis={"categoryorder": "array", "categoryarray": 統計表["鄉鎮市區"].tolist()},
+        height=150 + 28 * len(統計表),
+        margin={"l": 12, "r": 12, "t": 65, "b": 35},
+        title={"font": {"size": 16}},
+    )
+    return 圖
+
+
+def 建立各區站數圖(統計表):
+    """建立各區總站數、空站數和滿站數的分組橫條圖。"""
+    長表 = 統計表.melt(
+        id_vars="鄉鎮市區",
+        value_vars=["總站數", "空站數", "滿站數"],
+        var_name="統計項目",
+        value_name="站數",
+    )
+    圖 = px.bar(
+        長表,
+        x="站數",
+        y="鄉鎮市區",
+        color="統計項目",
+        barmode="group",
+        title="各鄉鎮市區站數統計",
+        labels={"鄉鎮市區": "", "站數": "站數", "統計項目": ""},
+        category_orders={"鄉鎮市區": 統計表["鄉鎮市區"].tolist()},
+    )
+    圖.update_layout(
+        autosize=True,
+        height=150 + 28 * len(統計表),
+        margin={"l": 12, "r": 12, "t": 65, "b": 35},
+        title={"font": {"size": 16}},
+    )
+    return 圖
+
+
+def 建立狀態地圖(資料, 抓取時間文字):
     """用色盲友善顏色與不同圓點大小表示站點狀態。"""
     有座標資料 = 資料.dropna(subset=["經度", "緯度"])
     if 有座標資料.empty:
@@ -369,6 +526,27 @@ def 建立狀態地圖(資料, 資料時間文字):
         )
     )
 
+    狀態圖例列 = []
+    for 狀態, 樣式 in 狀態樣式.items():
+        圓點直徑 = 樣式["大小"] * 2
+        狀態圖例列.append(
+            '<div style="display:flex; align-items:center; gap:8px; margin:4px 0;">'
+            f'<span style="display:inline-block; flex:none; width:{圓點直徑}px; '
+            f'height:{圓點直徑}px; border-radius:50%; background:{樣式["顏色"]}; '
+            'border:1px solid #202020;"></span>'
+            f"<span>{狀態}</span></div>"
+        )
+    圖例 = widgets.HTML(
+        value=(
+            '<div style="background:#ffffff; padding:7px 10px; '
+            'border:1px solid #777777; border-radius:4px; color:#202020; '
+            'font-size:12px; line-height:1.4;">'
+            '<strong>站點狀態</strong>'
+            f"{''.join(狀態圖例列)}</div>"
+        )
+    )
+    地圖.add_control(WidgetControl(widget=圖例, position="topright"))
+
     站點特徵 = []
     for 站 in 有座標資料.itertuples():
         可借車數 = "無資料" if pd.isna(站.可借車) else int(站.可借車)
@@ -390,7 +568,7 @@ def 建立狀態地圖(資料, 資料時間文字):
         )
 
     def 站點樣式(特徵):
-        """依站點狀態設定圓點顏色和大小。"""
+        """依站點狀態設定圓點顏色與大小。"""
         狀態 = 特徵["properties"]["狀態"]
         樣式 = 狀態樣式[狀態]
         return {
@@ -410,18 +588,12 @@ def 建立狀態地圖(資料, 資料時間文字):
         fields=["站名", "狀態", "可借車數", "可還空位"],
         zoom_to_layer=False,
     )
-    地圖.add_legend(
-        title="站點狀態（顏色與圓點大小）",
-        legend_dict={名稱: 樣式["顏色"] for 名稱, 樣式 in 狀態樣式.items()},
-        position="bottomright",
-        shape_type="circle",
-    )
     時間標籤 = widgets.HTML(
         value=(
             '<div style="background:#ffffff; padding:8px 10px; '
             'border:1px solid #777777; border-radius:4px; color:#202020; '
             'font-size:12px; line-height:1.5;">'
-            f'<strong>目前資料更新時間</strong><br>{資料時間文字}'
+            f'<strong>即時資料抓取時間</strong><br>{抓取時間文字}'
             "</div>"
         )
     )
@@ -438,8 +610,30 @@ def 格式化資料時間(時間):
     return str(時間)
 
 
+def 取得抓取時間說明(回應):
+    """依目前資料來源與更新結果說明即時資料抓取時間。"""
+    抓取時間 = 回應["抓取時間"]
+    if 抓取時間 is None:
+        if 即時模式:
+            return "尚未成功抓取；目前顯示快照"
+        return "快照模式，沒有即時抓取時間"
+
+    格式化時間 = 格式化資料時間(抓取時間)
+    if 回應["錯誤"]:
+        return f"最後成功抓取時間：{格式化時間}；最近一次更新失敗"
+    return 格式化時間
+
+
 @solara.component
 def 高雄市YouBike頁面():
+    更新刻度 = solara.use_reactive(0)
+
+    def 通知頁面檢查快取(_事件=None):
+        更新刻度.value += 1
+
+    頁面可見時計時器(event_tick=通知頁面檢查快取)
+    更新刻度.value
+
     solara.Title("高雄 YouBike 站點即時狀態地圖")
     solara.Markdown("# 高雄 YouBike 站點即時狀態地圖")
 
@@ -454,24 +648,25 @@ def 高雄市YouBike頁面():
 
     solara.Markdown("## 指標")
     卡片樣式 = {
-        "padding": "10px 12px",
+        "padding": "6px 7px",
         "border": "1px solid #d8dee4",
         "border-radius": "10px",
         "background-color": "#cad1aa",
         "min-width": "0",
+        "font-size": "12px",
+        "overflow-wrap": "anywhere",
     }
     with solara.Div(
         style={
             "display": "grid",
-            "grid-template-columns": "repeat(auto-fit, minmax(100px, 180px))",
-            "justify-content": "start",
-            "gap": "8px",
+            "grid-template-columns": "repeat(3, minmax(0, 1fr))",
+            "gap": "6px",
             "margin": "8px 0 20px",
         }
     ):
         for 指標名稱, 指標值, 補充說明 in 指標列表:
             with solara.Div(style=卡片樣式):
-                solara.Markdown(f"**{指標名稱}**\n\n## {指標值}\n\n{補充說明}")
+                solara.Markdown(f"**{指標名稱}**\n\n#### {指標值}\n\n{補充說明}")
 
     if 回應["錯誤"]:
         solara.Warning(
@@ -480,11 +675,21 @@ def 高雄市YouBike頁面():
     if 回應["沒有座標"]:
         solara.Warning(f"有 {回應['沒有座標']} 筆可借車資料找不到對應站點資料，未顯示於地圖。")
 
+    地圖 = solara.use_memo(
+        lambda: 建立狀態地圖(顯示資料, 取得抓取時間說明(回應)),
+        dependencies=[
+            狀態篩選.value,
+            回應["抓取時間"],
+            回應["錯誤"],
+            "圓點樣式",
+        ],
+        debug_name="高雄 YouBike 站點狀態地圖",
+    )
+
     if 顯示資料.empty:
         solara.Warning("目前沒有可顯示的站點資料。")
         return
 
-    地圖 = 建立狀態地圖(顯示資料, 格式化資料時間(回應["資料時間"]))
     if 地圖 is None:
         solara.Warning("目前沒有含座標的站點可顯示。")
         return
@@ -514,12 +719,45 @@ def 高雄市YouBike頁面():
     else:
         下次更新文字 = "快照模式，無下次更新"
 
+    if 即時模式 and 回應["抓取時間"] is not None:
+        if 回應["錯誤"]:
+            TDX更新時間標籤 = "最後成功資料中的 TDX UpdateTime"
+        else:
+            TDX更新時間標籤 = "即時資料的 TDX UpdateTime"
+    else:
+        TDX更新時間標籤 = "快照中的 TDX UpdateTime"
+
     solara.Markdown(
         "## 資料資訊\n"
         "- **資料來源：** TDX 運輸資料流通服務，高雄市公共自行車站點與車輛資料。\n"
-        f"- **資料時間（TDX UpdateTime）：** {格式化資料時間(回應['資料時間'])}\n"
+        f"- **即時資料抓取時間：** {取得抓取時間說明(回應)}\n"
+        f"- **{TDX更新時間標籤}：** {格式化資料時間(回應['資料時間'])}\n"
         f"- **下次更新時間：** {下次更新文字}"
     )
+
+    solara.Markdown("## 各鄉鎮市區站點統計")
+    solara.Markdown(
+        "以下統計以全部站點狀態計算，不受上方地圖狀態按鈕影響。"
+        "空站比例 = 空站數 ÷ 尚有營運的總站數。"
+    )
+    統計表, 未對應行政區數 = 計算各區統計(資料)
+    if 未對應行政區數:
+        solara.Warning(
+            f"有 {未對應行政區數} 筆站點沒有鄉鎮市區對照，未納入各區統計。"
+        )
+
+    if 統計表.empty:
+        solara.Warning("目前沒有可用的鄉鎮市區統計資料。")
+    else:
+        空站比例圖 = 建立各區空站比例圖(統計表)
+        各區站數圖 = 建立各區站數圖(統計表)
+        with solara.Div(style={"width": "100%", "min-width": "0"}):
+            solara.FigurePlotly(空站比例圖)
+            solara.FigurePlotly(各區站數圖)
+            solara.DataFrame(
+                統計表[["鄉鎮市區", "總站數", "空站數", "滿站數"]],
+                scrollable=False,
+            )
 
 
 頁面選擇 = solara.reactive("高雄市")
@@ -527,16 +765,27 @@ def 高雄市YouBike頁面():
 
 @solara.component
 def Page():
-    solara.Title("YouBike 站點觀察")
-    solara.Markdown("# YouBike 站點觀察")
-    solara.Select(
-        "選擇城市",
-        value=頁面選擇,
-        values=["臺北市", "高雄市"],
-    )
+    solara.Title("YouBike 站點")
+    with solara.Div(
+        style={
+            "width": "100%",
+            "max-width": "390px",
+            "margin": "0 auto",
+            "padding": "0 12px",
+            "box-sizing": "border-box",
+            "min-width": "0",
+            "overflow-x": "hidden",
+        }
+    ):
+        solara.Markdown("# YouBike 站點")
+        solara.Select(
+            "選擇城市",
+            value=頁面選擇,
+            values=["臺北市", "高雄市"],
+        )
 
-    if 頁面選擇.value == "臺北市":
-        台北市YouBike頁面()
-    else:
-        高雄市YouBike頁面()
+        if 頁面選擇.value == "臺北市":
+            台北市YouBike頁面()
+        else:
+            高雄市YouBike頁面()
 
