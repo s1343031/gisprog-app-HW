@@ -12,6 +12,7 @@ import leafmap.leafmap as leafmap
 import pandas as pd
 import plotly.express as px
 import solara
+import history
 
 DATA_PATH = Path(__file__).parent / "data" / "w3_youbike_long3.csv"
 
@@ -759,8 +760,103 @@ def 高雄市YouBike頁面():
                 scrollable=False,
             )
 
-
 頁面選擇 = solara.reactive("高雄市")
+
+
+@solara.component
+def 高雄市歷史資料頁面():
+    鄉鎮清單 = history.鄉鎮清單()
+    if not 鄉鎮清單:
+        solara.Warning("目前沒有可用的歷史鄉鎮資料。")
+        return
+
+    選擇鄉鎮 = solara.use_reactive(鄉鎮清單[0])
+    概況 = history.資料概況()
+    小時資料 = history.鄉鎮小時(選擇鄉鎮.value)
+    顯示表 = 小時資料[["小時", "快照數", "站次", "空車站次", "空車比例"]].copy()
+    顯示表.index = range(1, len(顯示表) + 1)
+    顯示表["空車比例"] = (顯示表["空車比例"] * 100).round(1).astype(str) + "%"
+
+    solara.Markdown("## 高雄市 YouBike 歷史資料")
+    solara.Markdown(
+        "選擇鄉鎮市區後，查看該區各小時的空車比例。"
+        "空車比例為該時段空車站次除以站次。"
+    )
+    solara.Select("選擇鄉鎮市區", value=選擇鄉鎮, values=鄉鎮清單)
+    solara.DataFrame(顯示表, scrollable=False)
+
+    折線資料 = 小時資料.melt(
+        id_vars="小時",
+        value_vars=["空車比例", "全縣市比例"],
+        var_name="比較項目",
+        value_name="比例",
+    )
+    折線資料["比較項目"] = 折線資料["比較項目"].replace(
+        {"空車比例": 選擇鄉鎮.value, "全縣市比例": "全高雄市平均"}
+    )
+    圖 = px.line(
+        折線資料,
+        x="小時",
+        y="比例",
+        color="比較項目",
+        markers=True,
+        title=f"{選擇鄉鎮.value}與全高雄市平均各小時空車比例",
+        labels={"小時": "小時（臺灣時間）", "比例": "空車比例", "比較項目": ""},
+    )
+    圖.update_layout(
+        autosize=True,
+        xaxis={"dtick": 1, "tickmode": "linear"},
+        yaxis_tickformat=".0%",
+        height=360,
+        margin={"l": 12, "r": 12, "t": 65, "b": 40},
+        title={"font": {"size": 16}},
+    )
+    with solara.Div(style={"width": "100%", "min-width": "0"}):
+        solara.FigurePlotly(圖)
+
+    solara.Markdown("## 選擇小時查看各鄉鎮市區空車比例")
+    有資料小時 = history.有資料小時()
+    if not 有資料小時:
+        solara.Warning("目前沒有可用的歷史快照小時。")
+    else:
+        選擇小時 = solara.use_reactive(有資料小時[0])
+        solara.Select("選擇小時（臺灣時間）", value=選擇小時, values=有資料小時)
+        各區小時資料 = history.各區小時(選擇小時.value)
+        各區顯示表 = 各區小時資料.copy()
+        各區顯示表["空車比例"] = (各區顯示表["空車比例"] * 100).round(1).astype(str) + "%"
+        各區顯示表.index = range(1, len(各區顯示表) + 1)
+        solara.DataFrame(各區顯示表, scrollable=False)
+
+        各區圖 = px.bar(
+            各區小時資料,
+            x="空車比例",
+            y="鄉鎮市區",
+            orientation="h",
+            title=f"臺灣時間 {選擇小時.value:02d} 時各鄉鎮市區空車比例",
+            labels={"鄉鎮市區": "", "空車比例": "空車比例"},
+            text="空車比例",
+        )
+        各區圖.update_layout(
+            autosize=True,
+            xaxis_tickformat=".0%",
+            yaxis={"categoryorder": "total ascending"},
+            height=150 + 30 * len(各區小時資料),
+            margin={"l": 12, "r": 12, "t": 65, "b": 35},
+            title={"font": {"size": 16}},
+        )
+        各區圖.update_traces(texttemplate="%{x:.1%}", textposition="outside", cliponaxis=False)
+        with solara.Div(style={"width": "100%", "min-width": "0"}):
+            solara.FigurePlotly(各區圖)
+
+    開始時間 = pd.Timestamp(概況["開始"]).strftime("%Y-%m-%d %H:%M")
+    結束時間 = pd.Timestamp(概況["結束"]).strftime("%Y-%m-%d %H:%M")
+    solara.Markdown(
+        "## 資料資訊\n"
+        "- **資料來源：** TDX 運輸資料流通服務，高雄市公共自行車即時車位資料。\n"
+        f"- **資料時間範圍（臺灣時間）：** {開始時間} 至 {結束時間}\n"
+        f"- **快照數：** {int(概況['快照數'])} 次\n"
+        "- **此資料非即時資料，不會自動更新。**"
+    )
 
 
 @solara.component
@@ -779,13 +875,15 @@ def Page():
     ):
         solara.Markdown("# YouBike 站點")
         solara.Select(
-            "選擇城市",
+            "選擇頁面",
             value=頁面選擇,
-            values=["臺北市", "高雄市"],
+            values=["臺北市", "高雄市", "高雄市歷史頁"],
         )
 
         if 頁面選擇.value == "臺北市":
             台北市YouBike頁面()
-        else:
+        elif 頁面選擇.value == "高雄市":
             高雄市YouBike頁面()
+        else:
+            高雄市歷史資料頁面()
 
